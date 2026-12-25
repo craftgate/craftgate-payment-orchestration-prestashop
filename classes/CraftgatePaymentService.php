@@ -20,7 +20,14 @@ class CraftgatePaymentService
 
         $craftgatePayment = $this->retrieveCraftgatePayment($checkoutToken);
         if ($craftgatePayment) {
-            $this->redirectOrderConfirmationPage($craftgatePayment, $customer);
+            $order = new Order((int)$craftgatePayment->getIdOrder());
+            // The cart id comes from the request, so it must belong to the order that was paid with this token.
+            if (!Validate::isLoadedObject($order) || (int)$order->id_cart !== (int)$cart->id) {
+                PrestaShopLogger::addLog("Cart " . (int)$cart->id . " does not match the order of the given checkout token", 3);
+                throw new Exception("Unknown error occurred!");
+            }
+
+            $this->redirectOrderConfirmationPage($order);
             exit();
         }
 
@@ -70,6 +77,8 @@ class CraftgatePaymentService
 
     private function createOrder(Cart $cart, Customer $customer, $checkoutFormResult): void
     {
+        $paymentCurrencyId = $this->alignCartCurrencyWithPayment($cart, $checkoutFormResult);
+
         self::$pendingInstallmentFee = $checkoutFormResult->installment > 1
             ? $checkoutFormResult->paidPrice - $checkoutFormResult->price
             : null;
@@ -81,7 +90,7 @@ class CraftgatePaymentService
             $this->module->displayName,
             null,
             ['transaction_id' => $checkoutFormResult->id],
-            null,
+            $paymentCurrencyId,
             false,
             $customer->secure_key,
         );
@@ -101,6 +110,44 @@ class CraftgatePaymentService
 
         $craftgatePayment->save();
 
+    }
+
+    /**
+     * The shopper can switch the storefront currency while the payment form is open. validateOrder compares the
+     * paid amount with the cart total as plain numbers, so the cart is put back into the currency that was paid.
+     * If the totals still differ, PrestaShop creates the order in the payment error state.
+     */
+    private function alignCartCurrencyWithPayment(Cart $cart, $checkoutFormResult): int
+    {
+        $paymentCurrencyId = empty($checkoutFormResult->currency)
+            ? 0
+            : (int)Currency::getIdByIsoCode($checkoutFormResult->currency, (int)$cart->id_shop);
+
+        if (!$paymentCurrencyId) {
+            throw new Exception("Currency of payment " . $checkoutFormResult->id . " could not be resolved for cart " . $cart->id);
+        }
+
+        if ((int)$cart->id_currency !== $paymentCurrencyId) {
+            PrestaShopLogger::addLog("Currency of cart " . $cart->id . " differs from the currency of payment " . $checkoutFormResult->id, 2);
+
+            $cart->id_currency = $paymentCurrencyId;
+            if (!$cart->update()) {
+                throw new Exception("Currency of cart " . $cart->id . " could not be updated");
+            }
+
+            // Totals cached earlier in this request are in the previous currency.
+            Cart::resetStaticCache();
+            Cache::clean('getPackageShippingCost_' . (int)$cart->id . '_*');
+        }
+
+        // A parallel request can switch the currency again before validateOrder loads the cart. Loading it here
+        // keeps the checked cart in PrestaShop's object cache, and validateOrder reads that copy.
+        $reloadedCart = new Cart((int)$cart->id);
+        if ((int)$reloadedCart->id_currency !== $paymentCurrencyId) {
+            throw new Exception("Currency of cart " . $cart->id . " changed while the order was being created");
+        }
+
+        return $paymentCurrencyId;
     }
 
     public function addInstallmentFee(Order $order): void
@@ -162,16 +209,14 @@ class CraftgatePaymentService
     }
 
 
-    public function redirectOrderConfirmationPage(CraftgatePayment $craftgatePayment, Customer $customer): void
+    public function redirectOrderConfirmationPage(Order $order): void
     {
-        $id_order = $craftgatePayment->getIdOrder();
-        $order = new Order($id_order);
         $link = new Link();
         $redirect_url = $link->getPageLink('order-confirmation', true, null, [
             'id_cart' => $order->id_cart,
             'id_module' => $this->module->id,
-            'id_order' => $id_order,
-            'key' => $customer->secure_key,
+            'id_order' => $order->id,
+            'key' => $order->secure_key,
         ]);
         Tools::redirect($redirect_url);
     }
